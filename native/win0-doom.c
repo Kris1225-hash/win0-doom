@@ -10,6 +10,7 @@
 #endif
 
 #include "driver/win0doom-audio.h"
+#include "music-synth.h"
 
 /*
  * The PCM ABI is only valid if PureDOOM still mixes 512 stereo S16LE frames
@@ -18,6 +19,11 @@
 typedef char win0doom_audio_block_bytes_check[
     (WIN0DOOM_PCM_BLOCK_FRAMES * WIN0DOOM_PCM_CHANNELS *
      (WIN0DOOM_PCM_BITS_PER_SAMPLE / 8) == WIN0DOOM_PCM_BLOCK_BYTES) ? 1 : -1
+];
+
+/* The music synth renders at the PCM ABI sample rate; fail if they drift. */
+typedef char music_synth_sample_rate_check[
+    (MUSIC_SYNTH_SAMPLE_RATE == WIN0DOOM_PCM_SAMPLE_RATE) ? 1 : -1
 ];
 
 /* Tiny CRT surface required by clang's optimizer and PureDOOM. */
@@ -142,6 +148,26 @@ static LONG data_prefix_index = -1;
 
 static BOOLEAN audio_available = TRUE;
 static ULONG audio_error_count;
+
+/*
+ * Music pacing: PureDOOM's I_TickSong() (doom_tick_midi()) decodes one MUS
+ * event per call and counts the score's delay bytes in 140 Hz ticks, so the
+ * client must call it 140 times per second for correct tempo. 10^7 / 140 =
+ * 71428.57 100-ns ticks; 71429 runs 0.0007% slow, which is inaudible and
+ * below the drift of the audio block pacing above.
+ */
+#define WIN0DOOM_MUSIC_TICKS 71429LL
+#define WIN0DOOM_MUSIC_MAX_CATCHUP 64
+
+/*
+ * Music sits under the sound effects: the effect block passes through at
+ * full scale and the synth output is added at this percentage, then clamped.
+ * The selftest tone already runs at half scale to leave headroom for this.
+ */
+#define WIN0DOOM_MUSIC_GAIN_PERCENT 50
+
+static short music_block[WIN0DOOM_PCM_BLOCK_FRAMES * WIN0DOOM_PCM_CHANNELS];
+static short mix_block[WIN0DOOM_PCM_BLOCK_BYTES / sizeof(short)];
 
 static const WCHAR *data_prefixes[] = {
     L"\\GLOBAL??\\C:\\Windows\\System32\\",
@@ -732,6 +758,31 @@ static void audio_selftest(void)
     native_print("\r\nwin0 doom: audio selftest submitted\r\n");
 }
 
+/*
+ * Mix the music synth into one PureDOOM sound-effect block. Sound effects
+ * pass through at full scale; the synth is added at WIN0DOOM_MUSIC_GAIN_PERCENT
+ * and the sum is clamped to int16. doom_get_sound_buffer() returns PureDOOM's
+ * static mixbuffer, so the mixed result goes to a separate static block.
+ */
+static void audio_mix_block(const short *sound_effects)
+{
+    const ULONG sample_count = WIN0DOOM_PCM_BLOCK_BYTES / sizeof(short);
+    ULONG index;
+
+    music_synth_render(music_block, (int)WIN0DOOM_PCM_BLOCK_FRAMES);
+    for (index = 0; index < sample_count; ++index) {
+        long mixed = (long)sound_effects[index] +
+            ((long)music_block[index] * WIN0DOOM_MUSIC_GAIN_PERCENT) / 100;
+
+        if (mixed > 32767) {
+            mixed = 32767;
+        } else if (mixed < -32768) {
+            mixed = -32768;
+        }
+        mix_block[index] = (short)mixed;
+    }
+}
+
 static void audio_service(LONGLONG *deadline)
 {
     LARGE_INTEGER now;
@@ -750,7 +801,8 @@ static void audio_service(LONGLONG *deadline)
      */
     while (now.QuadPart >= *deadline &&
            blocks < WIN0DOOM_AUDIO_MAX_CATCHUP) {
-        audio_write_block(doom_get_sound_buffer(), WIN0DOOM_PCM_BLOCK_BYTES);
+        audio_mix_block(doom_get_sound_buffer());
+        audio_write_block(mix_block, WIN0DOOM_PCM_BLOCK_BYTES);
         *deadline += WIN0DOOM_AUDIO_BLOCK_TICKS;
         ++blocks;
         if (!audio_available) {
@@ -764,6 +816,28 @@ static void audio_service(LONGLONG *deadline)
          * current time (not now + one block) so the next iteration resumes
          * mixing immediately and does not discard an extra period of audio.
          */
+        *deadline = now.QuadPart;
+    }
+}
+
+/*
+ * Drain PureDOOM's music event queue at 140 Hz and feed the synth. Like
+ * audio_service() this is deadline based, with the same resynchronise-after-
+ * stall policy: a long stall drops the backlog instead of fast-forwarding
+ * the song through a burst of events.
+ */
+static void music_service(LONGLONG *deadline)
+{
+    LARGE_INTEGER now;
+    int drained = 0;
+
+    NtQuerySystemTime(&now);
+    while (now.QuadPart >= *deadline && drained < WIN0DOOM_MUSIC_MAX_CATCHUP) {
+        music_synth_event(doom_tick_midi());
+        *deadline += WIN0DOOM_MUSIC_TICKS;
+        ++drained;
+    }
+    if (now.QuadPart >= *deadline) {
         *deadline = now.QuadPart;
     }
 }
@@ -930,6 +1004,7 @@ VOID NTAPI NtProcessStartup(PVOID StartupArgument)
     LARGE_INTEGER frame_delay;
     LARGE_INTEGER audio_time;
     LONGLONG audio_deadline;
+    LONGLONG music_deadline;
     NTSTATUS status;
 
     UNREFERENCED_PARAMETER(StartupArgument);
@@ -966,8 +1041,13 @@ VOID NTAPI NtProcessStartup(PVOID StartupArgument)
     doom_set_default_int("key_straferight", DOOM_KEY_D);
     doom_set_default_int("key_use", DOOM_KEY_E);
     /* PureDOOM's default sfx volume is 8/15; full scale makes the selftest
-     * tone and the demo's gunfire unambiguous in the host WAV capture. */
+     * tone and the demo's gunfire unambiguous in the host WAV capture.
+     * music_volume 15 scales the MUS channel-volume messages the same way
+     * so the synth's note amplitudes are consistent with the sfx level. */
     doom_set_default_int("sfx_volume", 15);
+    doom_set_default_int("music_volume", 15);
+
+    music_synth_init();
 
     native_print("\r\nwin0 doom: initializing puredoom...\r\n");
     doom_init(
@@ -980,9 +1060,11 @@ VOID NTAPI NtProcessStartup(PVOID StartupArgument)
 
     NtQuerySystemTime(&audio_time);
     audio_deadline = audio_time.QuadPart + WIN0DOOM_AUDIO_BLOCK_TICKS;
+    music_deadline = audio_time.QuadPart + WIN0DOOM_MUSIC_TICKS;
     frame_delay.QuadPart = -100000LL;
     for (;;) {
         poll_keyboard();
+        music_service(&music_deadline);
         audio_service(&audio_deadline);
         doom_update();
         status = present_frame();
