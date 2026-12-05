@@ -27,12 +27,28 @@ mkdir -p "$build_dir"
   /Fo"$build_dir/win0-doom.obj" \
   "$native_dir/win0-doom.c"
 
+"$llvm_bin/clang-cl" \
+  /c /nologo /O2 /GS- /GR- /Zl /W1 \
+  /clang:-Wno-nonportable-include-path \
+  /clang:-Wno-unknown-pragmas \
+  /clang:-Wno-ignored-pragma-intrinsic \
+  /clang:-Wno-pragma-pack \
+  /D_AMD64_ /D_WIN64 /DUNICODE /D_UNICODE \
+  /I"$sdk_root/Include/$sdk_version/km/crt" \
+  /I"$sdk_root/Include/$sdk_version/shared" \
+  /I"$sdk_root/Include/$sdk_version/um" \
+  /I"$sdk_root/Include/$sdk_version/ucrt" \
+  /I"$native_dir/.." \
+  /Fo"$build_dir/music-synth.obj" \
+  "$native_dir/music-synth.c"
+
 "$llvm_bin/lld-link" \
   /nologo /machine:x64 /subsystem:native \
   /entry:NtProcessStartup /nodefaultlib \
   /stack:4194304,65536 \
   /out:"$build_dir/win0doom.exe" \
   "$build_dir/win0-doom.obj" \
+  "$build_dir/music-synth.obj" \
   "$sdk_root/um/x64/ntdll.lib"
 
 "$llvm_bin/llvm-readobj" --file-headers --coff-imports "$build_dir/win0doom.exe"

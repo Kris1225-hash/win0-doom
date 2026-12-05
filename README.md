@@ -30,8 +30,10 @@ standard-vga aperture.
   Blaster 16 and its ISA DMA channel. a host-side `-audiodev wav` capture of a
   run contains the deterministic 440 Hz startup self-test and the attract
   demo's sound effects, and its per-second levels match a reference dump of
-  the same mixer output. music is not implemented: PureDOOM only emits MIDI
-  events and there is no synth in runlevel 0
+  the same mixer output. the soundtrack plays too: the client drains
+  PureDOOM's 140 Hz MIDI event pump into a platform-free client-side FM synth
+  (`native/music-synth.c`) and mixes it into the same PCM stream, so the
+  attract demo's and the in-game music reach the emulated SB16
 
 the keyboard and audio development records — failed paths, the working
 designs, measurements, and remaining work — are in [`NEXT.md`](NEXT.md).
@@ -114,8 +116,11 @@ leaves the RIFF/data sizes zeroed in the file; the analyzer derives the length
 from the file size and rewrites correct headers for the slices.
 
 the analyzer needs python3 with numpy and Pillow on the host. sound effects
-only: PureDOOM produces no music PCM, and `doom_tick_midi()` is a 140 Hz MIDI
-event pump that would need an OPL/FM synth the image does not have.
+and music: PureDOOM produces no music PCM of its own; `doom_tick_midi()` is
+the 140 Hz MIDI event pump that `native/music-synth.c` turns into FM-synth
+output the client mixes into the same stream.
+`native/build-music-synth-test.sh` runs the synth's host-side test suite on
+the build host and writes listenable WAVs into `native/build/`.
 
 ## what the keyboard filter does (and doesn't)
 
